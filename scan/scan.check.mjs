@@ -55,7 +55,7 @@ test('project labels keep the last two folders', () => {
   assert.equal(projectLabel('/home/me/code/app'), 'code/app')
 })
 
-test('the global scan reads incrementally and sums windows to the bucket', async () => {
+test('the global scan reads incrementally and sums active windows exactly', async () => {
   const dir = await fsp.mkdtemp(join(tmpdir(), 'token-almanac-'))
   const projects = join(dir, 'projects')
   const cache = join(dir, 'cache.json')
@@ -138,4 +138,26 @@ test('limit hits and readings become observations; plans and credentials are not
   assert.equal(hit.exact, false)
 
   await fsp.rm(dir, { recursive: true, force: true })
+})
+
+
+test('exact active window excludes earlier responses in its first bucket and future responses', async () => {
+  const dir = await fsp.mkdtemp(join(tmpdir(), 'token-almanac-'))
+  try {
+    const projects = join(dir, 'projects')
+    await fsp.mkdir(join(projects, 'p'), { recursive: true })
+    await fsp.writeFile(join(projects, 'p', 's.jsonl'), [
+      reply(1, '2026-10-10T01:02:00Z', 'claude-opus-5-6', usage(0, 500000, 0, 0)),
+      reply(2, '2026-10-10T01:05:00Z', 'claude-sonnet-5-6', usage(0, 1000, 0, 0)),
+      reply(3, '2026-10-10T01:09:00Z', 'claude-sonnet-5-6', usage(0, 900000, 0, 0)),
+    ].join('\n') + '\n')
+    const start = Date.parse('2026-10-10T01:04:00Z')
+    const g = await scanGlobal(projects, join(dir, 'cache.json'), { five_hour: start }, Date.parse('2026-10-10T01:08:00Z'))
+    assert.deepEqual(g.windows.five_hour.byModel, { 'claude-sonnet-5-6': [0, 1000, 0, 0, 0] })
+    assert.deepEqual(g.windows.five_hour.byProject, { 'Code/demo': [0, 1000, 0, 0, 0] })
+    // The all-history token totals are unaffected by the active-window boundary.
+    assert.equal(g.rows.reduce((sum, row) => sum + row[5], 0), 1401000)
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true })
+  }
 })

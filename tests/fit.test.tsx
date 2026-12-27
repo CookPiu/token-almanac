@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { compactWindow, costOf, estimateForWindow, fitKind, fittedWindow, guessPlan, segmentsOf, shareOf, spendByKind, stretchesOf } from '../hooks/register'
+import { compactWindow, costOf, estimateForWindow, fitKind, fittedWindow, guessPlan, segmentsOf, shareOf, spendByKind, stretchesOf, windowCalibration } from '../hooks/register'
 import type { GlobalView, Machine, Observation, PlanChoice, Vec } from '../types'
 
 const M = 1_000_000
@@ -126,11 +126,18 @@ describe('fit', () => {
     expect(Math.abs(fitted[1]! - truth[1]!) / truth[1]! < 0.1).toBe(true)
   })
 
-  test('pieces close every 5 points from the window start; a hit is the whole window', () => {
+  test('pieces close every 5 points from the window start; a hit closes the unobserved tail', () => {
     const segs = segmentsOf('five_hour', data)
     expect(segs.every(sg => sg.hit || sg.dy >= 0.05 - 1e-9)).toBe(true)
     expect(segs.filter(sg => sg.hit)).toHaveLength(3)
-    expect(segs.filter(sg => sg.hit).every(sg => sg.dy === 1)).toBe(true)
+    for (const hit of segs.filter(sg => sg.hit)) {
+      const pieces = segs.filter(sg => sg.window === hit.window)
+      expect(Math.abs(pieces.reduce((sum, sg) => sum + sg.dy, 0) - 1) < 1e-9).toBe(true)
+      const final = data.find(o => o.hit && o.resetsAt === hit.window)!
+      const model = Object.keys(final.byModel)[0]!
+      const total = pieces.reduce((sum, sg) => sum + (sg.c[model] ?? []).reduce((a, b) => a + b, 0), 0)
+      expect(Math.abs(total - costOf(model, final.byModel[model]!)) < 1e-8).toBe(true)
+    }
   })
 
   test('a weekly window with a few pieces leans on the five-hour fit, and one with its own evidence does not', () => {
@@ -277,6 +284,33 @@ describe('fit', () => {
     // A 5-point rise lasts one hour, then the remaining 5 points take 90 minutes at the historical rate.
     samples.points[0]![1] = 85
     expect(Math.round(estimateForWindow(w, scan, '30d', picks, NOW + HOUR, samples)!.etaMs! / 60_000)).toBe(150)
+  })
+
+  test('sustained exact current-window burn corrects overestimated dollar capacity without inflating it', () => {
+    const model = 'claude-opus-5-5'
+    const reset = NOW + 3 * HOUR
+    const calibrated = { ...fit, kind: 'five_hour', f: { [model]: 1 }, g: [0.01, 0.01, 0.01, 0.01], s: { pro: 1 } }
+    const readings = [0.1, 0.2, 0.3, 0.4].map((y, i): Observation => ({
+      kind: 'five_hour', resetsAt: reset, t: NOW - (3 - i) * 60_000, y, hit: false, exact: true,
+      byModel: { [model]: [0, (i + 1) * 250000, 0, 0, 0] },
+    }))
+    // $5 per 10 points: the current window holds $50, not the history's $100.
+    const scale = windowCalibration(calibrated, 'pro', readings, reset)
+    expect(Math.abs(scale - 1.8) < 1e-9).toBe(true)
+    const w = { kind: 'five_hour', percentUsed: 40, resetsAt: new Date(reset).toISOString() }
+    const hourly = { [model]: Array.from({ length: 24 }, () => [0, 10, 0, 0]) }
+    const spend = readings[readings.length - 1]!.byModel
+    const before = fittedWindow(w, calibrated, 'pro', spend, hourly, 0, NOW)!
+    const after = fittedWindow(w, calibrated, 'pro', spend, hourly, 0, NOW, null, scale)!
+    expect(before.capacityUsd).toBe(100)
+    expect(Math.abs(after.capacityUsd - 100 / 1.8) < 1e-8).toBe(true)
+    expect(Math.abs(after.remainingUsd - 60 / 1.8) < 1e-8).toBe(true)
+    expect(Math.abs(after.remainingUsd - 30) < Math.abs(before.remainingUsd - 30)).toBe(true)
+    expect(windowCalibration(calibrated, 'pro', readings.slice(0, 2), reset)).toBe(1)
+    expect(windowCalibration(calibrated, 'pro', readings.map(o => ({ ...o, exact: false })), reset)).toBe(1)
+    expect(windowCalibration(calibrated, 'pro', readings, reset + HOUR)).toBe(1)
+    const oneOff = readings.map((o, i) => ({ ...o, y: (i + 1) * 0.05 + (i >= 1 ? 0.2 : 0) }))
+    expect(windowCalibration(calibrated, 'pro', oneOff, reset)).toBe(1)
   })
 
   test('a fill exactly at reset has no early ETA, and missing pace is unknown', () => {

@@ -18,7 +18,7 @@ import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const BUCKET_MS = 10 * 60_000
-const CACHE_VERSION = 3
+const CACHE_VERSION = 4
 // Responses this recent are kept one by one, so a window's sums are exact to the response (a
 // week's window is the longest); older ones only in the 10-minute buckets.
 const RECENT_MS = 8 * 24 * 3_600_000
@@ -276,9 +276,10 @@ export async function scanGlobal(projectsDir, cachePath, windows, now = Date.now
       if (!use || keys.has(use.key) || use.at === 0 || use.v.every(n => n === 0)) return
       keys.add(use.key)
       const bucket = Math.floor(use.at / BUCKET_MS) * BUCKET_MS
-      const id = `${bucket}|${meta.project ?? basename(dirname(path))}|${use.model}`
+      const project = meta.project ?? basename(dirname(path))
+      const id = `${bucket}|${project}|${use.model}`
       addInto((cache.buckets[id] ??= zero()), use.v)
-      if (use.at >= cache.recentFrom) cache.recent.push([use.at, use.model, ...use.v])
+      if (use.at >= cache.recentFrom) cache.recent.push([use.at, use.model, ...use.v, project])
     })
     meta.keys = [...keys].slice(-KEYS_KEPT)
   }
@@ -291,7 +292,7 @@ export async function scanGlobal(projectsDir, cachePath, windows, now = Date.now
   await fsp.rename(tmp, cachePath)
 
   return {
-    ...summarize(cache.buckets, windows),
+    ...summarize(cache.buckets, windows, cache.recent, cache.recentFrom, now),
     observations: observations(cache.buckets, cache.hits, readings, cache.recent, cache.recentFrom),
     // The mod's environment may not keep this machine's time zone: days and hours are ours.
     today: localDay(new Date(now)),
@@ -307,7 +308,7 @@ const pad = n => String(n).padStart(2, '0')
 const localDay = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 
 // Per local day and hour, project and model; and since each window's start.
-export function summarize(buckets, windows) {
+export function summarize(buckets, windows, recent = [], recentFrom = Infinity, now = Infinity) {
   const rows = new Map()
   const win = Object.fromEntries(Object.entries(windows).map(([kind, start]) => [kind, { start, byModel: {}, byProject: {} }]))
   for (const [id, v] of Object.entries(buckets)) {
@@ -317,9 +318,23 @@ export function summarize(buckets, windows) {
     const key = `${localDay(date)}|${date.getHours()}|${project}|${model}`
     addInto(rows.get(key) ?? (rows.set(key, zero()), rows.get(key)), v)
     for (const w of Object.values(win)) {
-      if (start + BUCKET_MS <= w.start) continue
+      if (w.start >= recentFrom || start + BUCKET_MS <= w.start) continue
       addInto((w.byModel[model] ??= zero()), v)
       addInto((w.byProject[project] ??= zero()), v)
+    }
+  }
+  // For active windows covered by the exact response log, don't include the entire
+  // ten-minute bucket straddling their start (or any response after this scan time).
+  // A busy previous window can otherwise make the new window's inferred mix and
+  // dollar capacity much too high.
+  for (const [t, model, ...rest] of recent) {
+    if (t >= now) break
+    const v = rest.slice(0, 5)
+    const project = rest[5]
+    for (const w of Object.values(win)) {
+      if (w.start < recentFrom || t < w.start) continue
+      addInto((w.byModel[model] ??= zero()), v)
+      if (typeof project === 'string') addInto((w.byProject[project] ??= zero()), v)
     }
   }
   return {

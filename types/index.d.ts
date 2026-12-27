@@ -131,6 +131,8 @@ export type Machine = {
   views: { '30d': GlobalView; all: GlobalView }
   fits: Record<string, Fit>
   hits: Record<string, number[]>
+  // Conservative correction drawn from paired, exact readings in the current reset window.
+  windowCalibrations?: Record<string, { resetsAt: number; scale: number }>
 }
 
 export type ScanStatus = { state: 'idle' | 'scanning' | 'error'; message?: string }
