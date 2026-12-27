@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { compactWindow, costOf, globalView, priceOf, segmentsOf } from '../hooks/register'
+import { compactWindow, costOf, globalView, priceOf, segmentsOf, setPriceOverrides } from '../hooks/register'
 import type { GlobalScan, Observation, ScanRow, Vec } from '../types'
 
 const M = 1_000_000
@@ -38,6 +38,36 @@ describe('prices', () => {
     expect(priceOf('claude-opus-5-5-20261001')?.[0]).toBe(4)
     expect(priceOf('claude-opus-5')?.[0]).toBe(5)
     expect(priceOf('<synthetic>')).toBeNull()
+  })
+
+  test('new model IDs use their full price vectors, including suffixed IDs', () => {
+    const latest: Record<string, Vec> = {
+      'claude-opus-5-6': [4, 20, 0.2, 5, 8],
+      'claude-sonnet-5-6': [2, 10, 0.1, 2.5, 4],
+      'claude-fable-5-2': [8, 40, 0.2, 10, 16],
+      'claude-mythos-5-2': [8, 40, 0.2, 10, 16],
+    }
+    for (const [model, prices] of Object.entries(latest)) {
+      expect(priceOf(model)).toEqual(prices)
+      expect(priceOf(model + '-snapshot')).toEqual(prices)
+      expect(costOf(model, [0, 0, M, 0, 0])).toBe(prices[2])
+      expect(costOf(model, [M, M, M, M, M])).toBe(prices.reduce((a, b) => a + b, 0))
+    }
+    expect(priceOf('claude-opus-5-5')).toEqual([4, 20, 0.2, 5, 8])
+    expect(priceOf('claude-sonnet-5-5')).toEqual([2, 10, 0.1, 2.5, 4])
+    expect(priceOf('claude-fable-5-1')).toEqual([10, 50, 0.25, 12.5, 20])
+  })
+
+  test('a custom price still overrides a new default and its suffixed IDs', () => {
+    setPriceOverrides({ 'claude-opus-5-6': [1, 2, 3, 4, 5] })
+    try {
+      expect(priceOf('claude-opus-5-6')).toEqual([1, 2, 3, 4, 5])
+      expect(priceOf('claude-opus-5-6-snapshot')).toEqual([1, 2, 3, 4, 5])
+      expect(priceOf('claude-opus-5-5')).toEqual([4, 20, 0.2, 5, 8])
+    } finally {
+      setPriceOverrides({})
+    }
+    expect(priceOf('claude-opus-5-6')).toEqual([4, 20, 0.2, 5, 8])
   })
 })
 

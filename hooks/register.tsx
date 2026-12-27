@@ -153,18 +153,22 @@ export type Parsed = { totals: Tokens; byModel: Record<string, Tokens>; turns: T
 // ---- Prices and the global view --------------------------------------------
 
 // USD per million tokens: [input, output, cache read, cache write 5m, cache write 1h], from
-// https://platform.claude.com/docs/en/about-claude/pricing as read on 2026-10-10. Haiku 5.5's
+// https://platform.claude.com/docs/en/about-claude/pricing as read on 2026-12-27. Haiku 5.5's
 // higher rate for prompts over 100k tokens is not applied.
 const PRICES: Record<string, Vec> = {
+  'claude-fable-5-2': [8, 40, 0.2, 10, 16],
+  'claude-mythos-5-2': [8, 40, 0.2, 10, 16],
   'claude-fable-5-1': [10, 50, 0.25, 12.5, 20],
   'claude-mythos-5-1': [10, 50, 0.25, 12.5, 20],
   'claude-fable-5': [10, 50, 1, 12.5, 20],
   'claude-mythos-5': [10, 50, 1, 12.5, 20],
+  'claude-opus-5-6': [4, 20, 0.2, 5, 8],
   'claude-opus-5-5': [4, 20, 0.2, 5, 8],
   'claude-opus-5': [5, 25, 0.5, 6.25, 10],
   'claude-opus-4-8': [5, 25, 0.5, 6.25, 10],
   'claude-opus-4-7': [5, 25, 0.5, 6.25, 10],
   'claude-opus-4-6': [5, 25, 0.5, 6.25, 10],
+  'claude-sonnet-5-6': [2, 10, 0.1, 2.5, 4],
   'claude-sonnet-5-5': [2, 10, 0.1, 2.5, 4],
   'claude-sonnet-5': [2, 10, 0.2, 2.5, 4],
   'claude-sonnet-4-6': [3, 15, 0.3, 3.75, 6],
@@ -372,9 +376,9 @@ type Segment = { window: number; plan: string; dy: number; c: Record<string, num
 
 // The pieces the fit learns from. Within a window, from its start (0%, nothing spent) through
 // its readings, a piece closes each time the percent has risen 5 points or more: what that piece
-// spent, by model and kind, against how far the percent rose. A limit hit is the whole window
-// to 100%. Pieces let the different ways a window was used (a long session's cache reads, many
-// sessions' cache writes) each speak, where a window's running total would blur them.
+// spent, by model and kind, against how far the percent rose. A limit hit closes the final piece
+// to 100%, or the whole window if there were no readings. Pieces let the different ways a window
+// was used (a long session's cache reads, many sessions' cache writes) each speak, where a window's running total would blur them.
 export function segmentsOf(kind: string, all: readonly Observation[]): Segment[] {
   const byWindow = new Map<number, Observation[]>()
   for (const o of all) {
@@ -387,14 +391,17 @@ export function segmentsOf(kind: string, all: readonly Observation[]): Segment[]
     Object.fromEntries(Object.entries(a).map(([m, c]) => [m, c.map((x, k) => Math.max(0, x - (b[m]?.[k] ?? 0)))]))
   const out: Segment[] = []
   for (const [window, list] of byWindow) {
-    for (const obs of list.filter(o => o.hit)) out.push({ window, plan: CURRENT, dy: 1, c: kindsOf(obs.byModel), hit: true })
+    const hit = list.filter(o => o.hit).sort((a, b) => a.t - b.t)[0]
     let anchor = { y: 0, c: {} as Record<string, number[]> }
-    for (const o of list.filter(o => !o.hit).sort((a, b) => a.t - b.t)) {
+    for (const o of list.filter(o => !o.hit && (hit === undefined || o.t < hit.t)).sort((a, b) => a.t - b.t)) {
       if (o.y - anchor.y < 0.05) continue
       const c = kindsOf(o.byModel)
       out.push({ window, plan: CURRENT, dy: o.y - anchor.y, c: minus(c, anchor.c), hit: false })
       anchor = { y: o.y, c }
     }
+    // The hit closes only the unobserved tail; counting its full cumulative spend again
+    // double-weights completed windows and can distort the learned token mix.
+    if (hit !== undefined && anchor.y < 1) out.push({ window, plan: CURRENT, dy: 1 - anchor.y, c: minus(kindsOf(hit.byModel), anchor.c), hit: true })
   }
   return out.filter(s => Object.values(s.c).some(c => c.some(x => x > 0)))
 }
@@ -627,8 +634,8 @@ function solveSegments(
   // A quick fit (for how far each window strayed, no more) keeps tau and weighs down once.
   const isTauFitted = opts.warm === undefined && opts.quick !== true && nW >= MIN_TAU_WINDOWS
 
-  // A hit is the whole window, exact at 100%: it counts double, unless the window's readings already
-  // cut it into pieces, which say the same spend again. The windows from `before` on, held out,
+  // A hit-only window has one whole-window observation and counts double. A tail hit is
+  // disjoint from the preceding pieces and counts like them. The windows from `before` on, held out,
   // count for nothing.
   const cutWindows = new Set(segs.filter(sg => !sg.hit).map(sg => sg.window))
   const isOut = (wi: number) => opts.before !== undefined && wi >= opts.before
@@ -914,11 +921,9 @@ function solveSegments(
   }
 }
 
-// Each window's own pieces: those its readings cut it into, else its hit (which would say the same
-// spend again).
+// All pieces of a window, including a final hit tail; their spends and rises do not overlap.
 function ownPieces(segs: Segment[], pieceWindow: number[], wi: number): number[] {
-  const pieces = segs.map((_, i) => i).filter(i => pieceWindow[i] === wi)
-  return pieces.some(i => !segs[i]!.hit) ? pieces.filter(i => !segs[i]!.hit) : pieces
+  return segs.map((_, i) => i).filter(i => pieceWindow[i] === wi)
 }
 
 // What the windows rose over what the fit tells of their spend at their stretch's level, as a
@@ -939,25 +944,41 @@ function windowScale(segs: Segment[], solved: Solved, before = Infinity): number
   return strays.length < MIN_TAU_WINDOWS ? 1 : Math.exp(median(strays)!)
 }
 
-// How well the fit foretells each of the latest windows from the windows before it alone, as the
-// pane foretells the window to come: the windows from it on taken out, the rest fitted again from
-// where the whole fit settled, and its pieces (every one: the limit counts use this machine did
-// not see too) told at the level of the window before it, scaled by windowScale of the windows
-// before it. Returns the misses, in logs and taken whole: their median, the typical miss (on the
-// history this was checked on, the next window missed by less than it about half the time, where
-// a root mean square of the latest windows' misses came to half what the next ones missed by),
-// and their mean, which a window far off moves too, for choosing between fits; and how many
-// windows they rest on. Null when no window says.
-function forecastMiss(kind: string, segs: Segment[], preferRef: string, borrow: Fit | null, whole: Solved): { miss: number; mean: number; windows: number } | null {
-  const nW = Math.max(-1, ...whole.pieceWindow) + 1
+// A genuine rolling-origin check: the fit for a held-out window is initialized
+// from only earlier windows, not warmed from a fit that already saw its spend.
+// Reference models, plan priors, drift bins and robust weights are all selected
+// afresh. Do not borrow a five-hour fit containing later observations, or use
+// inferred plan labels discovered from future windows.
+function forecastMiss(kind: string, raw: Segment[], choices: readonly PlanChoice[], drift: number): { miss: number; mean: number; windows: number } | null {
+  const windows = [...new Set(raw.map(sg => sg.window))].sort((a, b) => a - b)
+  const length = windowLength(kind) ?? 0
   const misses: number[] = []
-  for (let wi = nW - 1; wi >= MIN_TAU_WINDOWS && misses.length < HELD_OUT_WINDOWS; wi -= 1) {
-    const own = ownPieces(segs, whole.pieceWindow, wi)
-    const rise = own.reduce((a, i) => a + segs[i]!.dy, 0)
+  for (let wi = windows.length - 1; wi >= MIN_TAU_WINDOWS && misses.length < HELD_OUT_WINDOWS; wi -= 1) {
+    const reset = windows[wi]!
+    const start = reset - length
+    const test = raw.filter(sg => sg.window === reset)
+    const rise = test.reduce((a, sg) => a + sg.dy, 0)
     if (rise < HELD_OUT_MIN_RISE) continue
-    const out = solveSegments(kind, segs, preferRef, borrow, { warm: whole, before: wi, maxIter: 3 })
-    const told = own.reduce((a, i) => a + out.predict(i, false), 0) * Math.exp(out.level(wi) - out.level(wi - 1)) * windowScale(segs, out, wi)
-    if (told > 0) misses.push(Math.abs(Math.log(told / rise)))
+    const known = choices.filter(c => c.at <= start)
+    const preferred = pickedPlan(known) ?? CURRENT
+    const training = raw.filter(sg => sg.window <= start)
+    if (new Set(training.map(sg => sg.window)).size < MIN_TAU_WINDOWS) continue
+    const through = training.map(sg => {
+      const began = sg.window - length
+      const plan = planAt(known, began) ?? known.find(c => c.at > began && c.plan !== null)?.plan ?? preferred
+      return { ...sg, plan }
+    })
+    const model = solveSegments(kind, through, preferred, null, { drift, quick: true })
+    const plan = planAt(known, start) ?? preferred
+    const futureChanges = OFFICIAL_CHANGES.filter(c => c.kind === kind && c.at > Math.max(...training.map(sg => sg.window)) - length && c.at <= start)
+    if (futureChanges.some(c => c.x === null)) continue
+    const capacityChange = futureChanges.reduce((a, c) => a * c.x!, 1)
+    const fittedPlanScale = planScale(model.fit, plan)
+    if (fittedPlanScale === null || !(fittedPlanScale > 0)) continue
+    const told = test.reduce((a, sg) => a + Object.entries(sg.c).reduce((sum, [m, c]) =>
+      sum + (model.fit.f[m] ?? 1) * c.reduce((x, v, k) => x + model.fit.g[k]! * v, 0), 0), 0) *
+      windowScale(through, model) / (fittedPlanScale * capacityChange)
+    if (told > 0 && Number.isFinite(told)) misses.push(Math.abs(Math.log(told / rise)))
   }
   return misses.length === 0 ? null : { miss: median(misses)!, mean: misses.reduce((a, b) => a + b, 0) / misses.length, windows: misses.length }
 }
@@ -1108,8 +1129,8 @@ export function fitKind(kind: string, all: readonly Observation[], choices: read
   // follows each day's few windows and how they strayed, and the window to come is told off by that.
   const drifting = solveSegments(kind, segs, preferRef, borrow)
   const still = solveSegments(kind, segs, preferRef, borrow, { drift: 0 })
-  const missDrifting = forecastMiss(kind, segs, preferRef, borrow, drifting)
-  const missStill = forecastMiss(kind, segs, preferRef, borrow, still)
+  const missDrifting = forecastMiss(kind, raw, sorted, DRIFT)
+  const missStill = forecastMiss(kind, raw, sorted, 0)
   const isStill = missStill !== null && missDrifting !== null && missStill.mean < missDrifting.mean
   const solved = isStill ? still : drifting
   const scale = windowScale(segs, solved)
@@ -1171,6 +1192,31 @@ export function shareOf(fit: Fit, plan: string, byModel: Record<string, Vec>): n
   return share
 }
 
+// Calibrate the current window against fresh, exactly matched token/percentage readings.
+// Only a sustained faster burn can reduce the estimate: isolated jumps (e.g. use on
+// another device) do not set the scale, and slow readings never inflate capacity.
+// Each reading has up to half a percentage point of rounding error, so subtract a
+// full point from the rise before comparing it with the fit.
+export function windowCalibration(fit: Fit, plan: string, observations: readonly Observation[], reset: number): number {
+  const exact = observations.filter(o => o.kind === fit.kind && o.resetsAt === reset && o.exact === true && !o.hit)
+  if (!Number.isFinite(reset) || exact.length < 3) return 1
+  const pieces = segmentsOf(fit.kind, exact).slice(-HELD_OUT_WINDOWS)
+  const scale = planScale(fit, plan)
+  if (scale === null || !(scale > 0)) return 1
+  const ratios: number[] = []
+  let rise = 0
+  for (const piece of pieces) {
+    const told = Object.entries(piece.c).reduce((sum, [m, c]) =>
+      sum + (fit.f[m] ?? 1) * c.reduce((v, x, k) => v + fit.g[k]! * x, 0) / scale, 0)
+    if (!(told > 0) || piece.dy < 0.05 - 1e-9) continue
+    const ratio = Math.max(0, piece.dy - 0.01) / told
+    if (!Number.isFinite(ratio)) continue
+    rise += piece.dy
+    ratios.push(ratio)
+  }
+  return ratios.length < 3 || rise < 0.15 - 1e-9 ? 1 : Math.max(1, median(ratios) ?? 1)
+}
+
 export type FittedEstimate = {
   plan: string
   capacityUsd: number
@@ -1194,6 +1240,7 @@ export function fittedWindow(
   tzOffsetMin: number,
   now: number,
   pace: ReturnType<typeof recentPace> = null,
+  calibration = 1,
 ): FittedEstimate | null {
   const reset = Date.parse(w.resetsAt ?? '')
   if (reset <= now || fit === undefined || fit.confidence === 'none') return null
@@ -1202,14 +1249,15 @@ export function fittedWindow(
 
   const y = w.percentUsed / 100
   const left = Math.max(0, 1 - y)
-  const explained = shareOf(fit, plan ?? CURRENT, windowByModel ?? {})
+  const correction = Number.isFinite(calibration) ? Math.max(1, calibration) : 1
+  const explained = shareOf(fit, plan ?? CURRENT, windowByModel ?? {}) * correction
   const windowUsd = Object.entries(windowByModel ?? {}).reduce((acc, [m, v]) => acc + costOf(m, v), 0)
 
   const perHour = new Array<number>(24).fill(0)
   const usdHour = new Array<number>(24).fill(0)
   for (const [m, hours] of Object.entries(hourly)) {
     hours.forEach((kinds, hour) => {
-      perHour[hour]! += ((fit.f[m] ?? 1) * kinds.reduce((acc, x, k) => acc + fit.g[k]! * x, 0)) / s
+      perHour[hour]! += ((fit.f[m] ?? 1) * kinds.reduce((acc, x, k) => acc + fit.g[k]! * x, 0)) * correction / s
       usdHour[hour]! += kinds.reduce((a, b) => a + b, 0)
     })
   }
@@ -1260,7 +1308,9 @@ export function estimateForWindow(w: Window, scan: Machine | null, span: '30d' |
   const fresh = samples && Number.isFinite(reset) && samples.resetsAt === w.resetsAt &&
     last && last[0] <= now && now - last[0] <= RATE_MIN_SPAN_MS
   const pace = fresh ? recentPace(samples.points, w.percentUsed, now) : null
-  return fittedWindow(w, fit, plan, spend, scan.views[span].hourlyByModel, scan.tzOffsetMin, now, pace)
+  const calibration = scan.windowCalibrations?.[w.kind]
+  return fittedWindow(w, fit, plan, spend, scan.views[span].hourlyByModel, scan.tzOffsetMin, now, pace,
+    calibration?.resetsAt === reset ? calibration.scale : 1)
 }
 
 // ---- Engine calls ---------------------------------------------------------
@@ -1424,7 +1474,8 @@ async function refit($: EngineInterface): Promise<void> {
   const snap = await read($, snapshot)
   const choices = await read($, planChoices)
   const kinds = [...new Set([...scan.observations.map(o => o.kind), ...(snap?.windows ?? []).map(w => w.kind)])].sort()
-  const key = JSON.stringify([scan.observations.length, scan.observations.reduce((a, o) => Math.max(a, o.t), 0), choices, kinds])
+  // Late transcript rows or price overrides can change paired spend without adding a reading.
+  const key = JSON.stringify([scan.observations, choices, kinds, priceOverrides])
   let fits = fitMemo?.key === key ? fitMemo.fits : null
   if (fits === null) {
     // The five-hour window first: the others lean on it once it is sure enough.
@@ -1447,7 +1498,16 @@ async function refit($: EngineInterface): Promise<void> {
     const cost = Object.entries(o.byModel).reduce((acc, [m, v]) => acc + costOf(m, v), 0)
     if (cost > 0) (hits[o.kind] ??= []).push(cost)
   }
-  const next: Machine = { at: scan.at, files: scan.files, tzOffsetMin: scan.tzOffsetMin, windows: scan.windows, views, fits, hits }
+  const windowCalibrations: NonNullable<Machine['windowCalibrations']> = {}
+  for (const w of snap?.windows ?? []) {
+    const fit = fits[w.kind]
+    const reset = Date.parse(w.resetsAt ?? '')
+    const length = windowLength(w.kind)
+    if (!fit || length === null || !Number.isFinite(reset)) continue
+    const plan = planAt(choices, reset - length) ?? fit.windowPlans[String(reset)] ?? fit.latest ?? CURRENT
+    windowCalibrations[w.kind] = { resetsAt: reset, scale: windowCalibration(fit, plan, scan.observations, reset) }
+  }
+  const next: Machine = { at: scan.at, files: scan.files, tzOffsetMin: scan.tzOffsetMin, windows: scan.windows, views, fits, hits, windowCalibrations }
   await update($, machine, () => next)
 }
 
